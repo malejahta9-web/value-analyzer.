@@ -147,6 +147,12 @@ input,select{width:100%;padding:9px;border:1px solid var(--bd);border-radius:9px
 </section>
 
 <section id="fouls" class="hide">
+ <div class="c"><h2>🤖 Selección del día</h2>
+  <label>Mercado</label><select id="pm"><option value="fouls">Faltas</option><option value="cards">Tarjetas</option><option value="corners">Córneres</option><option value="goals">Goles (más/menos 2.5)</option></select>
+  <label style="margin-top:8px">Periodo (no aplica a goles)</label><select id="pp"><option value="full">Partido completo</option><option value="half">Primer tiempo</option></select>
+  <button class="b" onclick="foulsPick()">Pedir selección</button>
+  <div id="pickbox"></div>
+ </div>
  <div class="c"><h2>Faltas y tarjetas</h2>
   <div class="g">
    <div style="grid-column:1/3"><label>Partido</label><input id="fm" placeholder="Ej: Thun vs Gent"></div>
@@ -332,6 +338,14 @@ function analyzeFouls(){
 /* Admin */
 function saveName(){S.name=$("nm").value.trim();save()}
 function resetAll(){S={bank:1000,kf:0.25,cap:5,bets:[],best:null,name:""};save();show("home")}
+function foulsPick(){
+ var b=$("pickbox");b.innerHTML='<div class="mut" style="margin-top:10px">Analizando partidos... puede tardar un minuto.</div>';
+ fetch("/api/pick?market="+$("pm").value+"&period="+$("pp").value+"&name="+encodeURIComponent(S.name||"")).then(function(r){return r.json()}).then(function(d){
+  if(d.error||d.none){b.innerHTML='<div class="v bad">'+esc(d.error||d.none)+'</div>';return}
+  window._pick=d.message;
+  b.innerHTML='<div class="v" style="white-space:pre-wrap;background:var(--inp);font-weight:400">'+esc(d.message)+'</div><button class="b2" style="margin:8px 0 0" onclick="copyPick()">Copiar mensaje</button>'
+ }).catch(function(){b.innerHTML='<div class="v bad">Esta función solo está disponible en tu servidor.</div>'})}
+function copyPick(){try{navigator.clipboard.writeText(window._pick||"")}catch(e){}}
 function fetchFouls(){
  var p=$("fm").value.split(/\s+vs\.?\s+/i);
  if(p.length<2){$("fres").innerHTML='<div class="c bad">Escribe el partido como “Equipo A vs Equipo B”.</div>';return}

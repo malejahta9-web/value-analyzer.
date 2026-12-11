@@ -83,16 +83,23 @@ function poissonProbs(lh, la) {
   const T = pH + pD + pA;
   return { pH: pH / T, pD: pD / T, pA: pA / T, pO, pU: 1 - pO };
 }
-async function foulsAvg(teamId, n) {
+async function teamStats(teamId, n) {
   const fx = await af(`/fixtures?team=${teamId}&last=${n}`, 12 * 3600e3);
-  const v = [];
+  const a = { fouls: [], cards: [], corners: [] };
   for (const f of fx) {
     const st = await af(`/fixtures/statistics?fixture=${f.fixture.id}&team=${teamId}`, 7 * 86400e3);
-    const x = st[0] && st[0].statistics.find(s => s.type === "Fouls");
-    if (x && x.value != null) v.push(Number(x.value));
+    const s = st[0] && st[0].statistics;
+    if (!s) continue;
+    const g = t => { const x = s.find(y => y.type === t); return x && x.value != null ? Number(x.value) : null; };
+    const fo = g("Fouls"), yc = g("Yellow Cards"), rc = g("Red Cards"), co = g("Corner Kicks");
+    if (fo != null) a.fouls.push(fo);
+    if (yc != null) a.cards.push(yc + (rc || 0));
+    if (co != null) a.corners.push(co);
   }
-  return v.length ? { avg: v.reduce((a, b) => a + b, 0) / v.length, n: v.length } : null;
+  const m = v => v.length ? { avg: v.reduce((x, y) => x + y, 0) / v.length, n: v.length } : null;
+  return { fouls: m(a.fouls), cards: m(a.cards), corners: m(a.corners) };
 }
+async function foulsAvg(teamId, n) { return (await teamStats(teamId, n)).fouls; }
 
 /* ---------- The Odds API ---------- */
 function fmtDate(iso) {
@@ -163,7 +170,7 @@ async function load() {
         usedModel = true;
         note = `Goles esperados por estadísticas: ${s.lh.toFixed(2)} - ${s.la.toFixed(2)}. Probabilidad = ${Math.round(W * 100)}% modelo de goles + ${Math.round((1 - W) * 100)}% consenso de casas. Cuota = la mejor disponible.`;
       }
-      events.push({ s: sportLabel(sp), l: ev.sport_title, h: ev.home_team, a: ev.away_team, t: fmtDate(ev.commence_time), ts: ev.commence_time, mk, note });
+      events.push({ s: sportLabel(sp), l: ev.sport_title, h: ev.home_team, a: ev.away_team, t: fmtDate(ev.commence_time), ts: ev.commence_time, mk, note, xg: s ? [s.lh, s.la] : null });
     }
   }
   events.sort((a, b) => new Date(a.ts) - new Date(b.ts));
@@ -176,6 +183,70 @@ app.get("/api/events", async (req, res) => {
   if (!KEY) return res.status(500).json({ error: "Falta la variable ODDS_API_KEY" });
   try { res.json(await load()); }
   catch (e) { console.error(e); res.status(502).json({ error: "No se pudo consultar la API de cuotas" }); }
+});
+
+function erf(x) { const sg = x < 0 ? -1 : 1; x = Math.abs(x); const t = 1 / (1 + 0.3275911 * x); return sg * (1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x)); }
+const cdf = z => 0.5 * (1 + erf(z / Math.SQRT2));
+const TARGET = parseFloat(process.env.FOULS_TARGET) || 0.70;
+const FOULS_MATCHES = parseInt(process.env.FOULS_MATCHES) || 4;
+function pickLine(mu, target, vr = 1.3) {
+  const sd = Math.sqrt(mu * vr);
+  let best = null;
+  for (let L = 0.5; L <= 60.5; L += 1) {
+    const p = 1 - cdf((Math.floor(L) + 0.5 - mu) / sd);
+    if (p >= target) best = { L, p };
+  }
+  return best;
+}
+const MK = {
+  fouls: { label: "faltas", key: "fouls", vr: 1.3 },
+  cards: { label: "tarjetas", key: "cards", vr: 1.2 },
+  corners: { label: "córneres", key: "corners", vr: 1.2 }
+};
+app.get(["/api/pick", "/api/foulspick"], async (req, res) => {
+  const market = req.query.market === "goals" ? "goals" : (MK[req.query.market] ? req.query.market : "fouls");
+  if (!KEY || (market !== "goals" && !AFKEY)) return res.status(500).json({ error: market === "goals" ? "Falta ODDS_API_KEY en Render" : "Faltan las claves ODDS_API_KEY o API_FOOTBALL_KEY en Render" });
+  try {
+    const data = await load();
+    const half = req.query.period === "half" && market !== "goals";
+    const k = half ? 0.46 : 1;
+    const name = String(req.query.name || "amigo").slice(0, 30);
+    const limit = Date.now() + 36 * 3600e3;
+    const soccer = data.events.filter(e => e.s === "Fútbol" && new Date(e.ts).getTime() < limit);
+    if (!soccer.length) return res.json({ none: "No hay partidos de fútbol en las próximas 36 horas." });
+    const label = market === "goals" ? "goles" : MK[market].label;
+    const head = `🤖 ${name}, me pediste una cuota baja con respaldo estadístico, específicamente en el mercado de ${label}. Después de analizar los encuentros de hoy, esta es mi mejor selección:`;
+    let body;
+    if (market === "goals") {
+      let best = null;
+      for (const e of soccer) for (const x of e.mk) {
+        if (x[4] !== "totals") continue;
+        if (!best || x[1] > best.p) best = { e, label: x[0].split(" · ")[0], book: x[0].split(" · ")[1], p: x[1], o: x[2] };
+      }
+      if (!best) return res.json({ none: "No encontré cuotas de goles con suficientes casas." });
+      const ev = best.p * best.o - 1;
+      const xg = best.e.xg ? best.e.xg[0] + best.e.xg[1] : null;
+      body = `🏆 ${best.e.l}\n⚽ ${best.e.h} vs. ${best.e.a}\n🎯 ${best.label}.\n📊 Cuota: ${best.o.toFixed(2)} (${best.book})\n⏰ ${best.e.t}\n\n` + (xg ? `Mi proyección estadística es de ${xg.toFixed(1)} goles en el partido.\n` : "") + `Probabilidad estimada: ${(best.p * 100).toFixed(0)}%. ` + (ev > 0.03 ? `✅ Tiene valor (EV +${(ev * 100).toFixed(1)}%).` : `Sin valor claro a esa cuota (EV ${(ev * 100).toFixed(1)}%).`) + `\n\n⚠️ La cuota es la mejor entre varias casas. Verifica la de tu casa.`;
+    } else {
+      const cfg = MK[market];
+      const find = n => { for (const t of tables.values()) { const f = findTeam(t, n); if (f) return f; } return null; };
+      const picks = [];
+      for (const e of soccer.slice(0, FOULS_MATCHES)) {
+        const H = find(e.h), A = find(e.a);
+        if (!H || !A) continue;
+        const sh = (await teamStats(H.team.id, 5))[cfg.key], sa = (await teamStats(A.team.id, 5))[cfg.key];
+        if (!sh || !sa || sh.n < 3 || sa.n < 3) continue;
+        const mu = (sh.avg + sa.avg) * k;
+        const sel = pickLine(mu, TARGET, cfg.vr);
+        if (sel) picks.push({ e, mu, L: sel.L, p: sel.p });
+      }
+      if (!picks.length) return res.json({ none: `No pude proyectar ${cfg.label} con datos suficientes para los partidos de hoy.` });
+      picks.sort((a, b) => b.p - a.p);
+      const { e, mu, L, p } = picks[0];
+      body = `🏆 ${e.l}\n⚽ ${e.h} vs. ${e.a}\n🎯 Más de ${L} ${cfg.label} ${half ? "en el primer tiempo" : "en el partido"}.\n📊 Cuota mínima para valor: ${(1.03 / p).toFixed(2)} (justa: ${(1 / p).toFixed(2)})\n⏰ ${e.t}\n\nMi proyección estadística es de ${mu.toFixed(1)} ${cfg.label} ${half ? "antes del descanso" : "en el partido"}.\n\n⚠️ Verifica la línea y la cuota en tu casa. Si paga menos que la cuota mínima, no hay valor.`;
+    }
+    res.json({ message: head + "\n\n" + body });
+  } catch (err) { console.error(err); res.status(502).json({ error: err.message }); }
 });
 
 app.get("/api/fouls", async (req, res) => {
@@ -195,4 +266,4 @@ if (require.main === module) {
   const PORT = process.env.PORT || 3000;
   app.listen(PORT, () => console.log("Value Analyzer en puerto " + PORT));
 }
-module.exports = { consensus, norm, findTeam, stats, poissonProbs };
+module.exports = { pickLine, consensus, norm, findTeam, stats, poissonProbs };

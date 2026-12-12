@@ -9,6 +9,7 @@ const REGIONS = process.env.REGIONS || "eu";
 const TTL = (parseInt(process.env.CACHE_MINUTES) || 180) * 60000;
 const DAYS = parseInt(process.env.DAYS_AHEAD) || 3;
 const MIN_BOOKS = parseInt(process.env.MIN_BOOKS) || 3;
+const BASKET_MARKETS = process.env.BASKET_MARKETS || "h2h,spreads,totals";
 const TZ = process.env.TZ_NAME || "America/Bogota";
 const W = process.env.MODEL_WEIGHT !== undefined ? parseFloat(process.env.MODEL_WEIGHT) : 0.4;
 const now = new Date();
@@ -108,33 +109,52 @@ function fmtDate(iso) {
 function sportLabel(sp) {
   return sp.startsWith("soccer") ? "Fútbol" : sp.startsWith("basketball") ? "Baloncesto" : sp.startsWith("tennis") ? "Tenis" : "Deporte";
 }
-function consensus(ev, isSoccer) {
+function consensus(ev, isSoccer, isBasket) {
+  const mode = arr => { const c = {}; let best = null; for (const v of arr) { c[v] = (c[v] || 0) + 1; if (best === null || c[v] > c[best]) best = v; } return best; };
+  const lines = {};
+  if (isBasket) {
+    const pts = { totals: [], spreads: [] };
+    for (const bk of ev.bookmakers || []) for (const m of bk.markets || []) {
+      if (m.key === "totals") { const o = (m.outcomes || []).find(x => x.name === "Over"); if (o && o.point != null) pts.totals.push(o.point); }
+      if (m.key === "spreads") { const o = (m.outcomes || []).find(x => x.name === ev.home_team); if (o && o.point != null) pts.spreads.push(o.point); }
+    }
+    lines.totals = mode(pts.totals);
+    lines.spreads = mode(pts.spreads);
+  }
   const groups = {};
   for (const bk of ev.bookmakers || []) {
     for (const m of bk.markets || []) {
-      if (m.key !== "h2h" && m.key !== "totals") continue;
+      if (m.key !== "h2h" && m.key !== "totals" && m.key !== "spreads") continue;
       let outs = m.outcomes || [];
       if (m.key === "totals") {
-        outs = outs.filter(o => o.point === 2.5);
-        if (!isSoccer || outs.length !== 2) continue;
+        if (!isSoccer && !isBasket) continue;
+        outs = outs.filter(o => o.point === (isBasket ? lines.totals : 2.5));
+        if (outs.length !== 2) continue;
+      }
+      if (m.key === "spreads") {
+        if (!isBasket) continue;
+        const h = outs.find(o => o.name === ev.home_team);
+        if (!h || h.point !== lines.spreads || outs.length !== 2) continue;
       }
       if (outs.length < 2) continue;
       const sum = outs.reduce((s, o) => s + 1 / o.price, 0);
       const g = groups[m.key] || (groups[m.key] = {});
       for (const o of outs) {
-        const x = g[o.name] || (g[o.name] = { ps: [], best: 0, book: "", bk: {} });
+        const x = g[o.name] || (g[o.name] = { ps: [], best: 0, book: "", bk: {}, pt: o.point });
         x.ps.push(1 / o.price / sum);
         x.bk[bk.title] = o.price;
         if (o.price > x.best) { x.best = o.price; x.book = bk.title; }
       }
     }
   }
-  const label = (k, n) => k === "h2h" ? (n === "Draw" ? "Empate" : "Gana " + n) : (n === "Over" ? "Más de 2.5 goles" : "Menos de 2.5 goles");
+  const label = (k, n, pt) => k === "h2h" ? (n === "Draw" ? "Empate" : "Gana " + n)
+    : k === "totals" ? (isBasket ? `${n === "Over" ? "Más" : "Menos"} de ${pt} puntos` : (n === "Over" ? "Más de 2.5 goles" : "Menos de 2.5 goles"))
+    : `${n} ${pt > 0 ? "+" : ""}${pt}`;
   const out = [];
-  for (const k of ["h2h", "totals"]) {
+  for (const k of ["h2h", "totals", "spreads"]) {
     for (const [n, x] of Object.entries(groups[k] || {})) {
       if (x.ps.length < MIN_BOOKS) continue;
-      out.push([label(k, n) + " · " + x.book, x.ps.reduce((a, b) => a + b, 0) / x.ps.length, x.best, x.ps.length, k, n, x.bk]);
+      out.push([label(k, n, x.pt) + " · " + x.book, x.ps.reduce((a, b) => a + b, 0) / x.ps.length, x.best, x.ps.length, k, n, x.bk]);
     }
   }
   return out;
@@ -147,7 +167,8 @@ async function load() {
   const limit = Date.now() + DAYS * 86400000;
   for (const sp of SPORTS) {
     const isSoccer = sp.startsWith("soccer");
-    const url = `https://api.the-odds-api.com/v4/sports/${sp}/odds/?apiKey=${KEY}&regions=${REGIONS}&markets=${isSoccer ? "h2h,totals" : "h2h"}&oddsFormat=decimal`;
+    const isBasket = sp.startsWith("basketball");
+    const url = `https://api.the-odds-api.com/v4/sports/${sp}/odds/?apiKey=${KEY}&regions=${REGIONS}&markets=${isSoccer ? "h2h,totals" : isBasket ? BASKET_MARKETS : "h2h"}&oddsFormat=decimal`;
     const r = await fetch(url);
     if (!r.ok) { console.error("Odds API", sp, r.status); continue; }
     remaining = r.headers.get("x-requests-remaining") || remaining;
@@ -156,7 +177,7 @@ async function load() {
     for (const ev of await r.json()) {
       const t = new Date(ev.commence_time).getTime();
       if (t < Date.now() || t > limit) continue;
-      const mk = consensus(ev, isSoccer);
+      const mk = consensus(ev, isSoccer, isBasket);
       if (!mk.length) continue;
       let note = null;
       const s = tbl && stats(tbl, ev.home_team, ev.away_team);
@@ -198,35 +219,40 @@ function pickLine(mu, target, vr = 1.3) {
   }
   return best;
 }
+const ODDS_MK = ["goals", "winner", "nba", "nbatotal", "nbaspread"];
 const MK = {
   fouls: { label: "faltas", key: "fouls", vr: 1.3 },
   cards: { label: "tarjetas", key: "cards", vr: 1.2 },
   corners: { label: "córneres", key: "corners", vr: 1.2 }
 };
 app.get(["/api/pick", "/api/foulspick"], async (req, res) => {
-  const market = req.query.market === "goals" ? "goals" : (MK[req.query.market] ? req.query.market : "fouls");
-  if (!KEY || (market !== "goals" && !AFKEY)) return res.status(500).json({ error: market === "goals" ? "Falta ODDS_API_KEY en Render" : "Faltan las claves ODDS_API_KEY o API_FOOTBALL_KEY en Render" });
+  const market = ODDS_MK.includes(req.query.market) ? req.query.market : (MK[req.query.market] ? req.query.market : "fouls");
+  if (!KEY || (!ODDS_MK.includes(market) && !AFKEY)) return res.status(500).json({ error: ODDS_MK.includes(market) ? "Falta ODDS_API_KEY en Render" : "Faltan las claves ODDS_API_KEY o API_FOOTBALL_KEY en Render" });
   try {
     const data = await load();
-    const half = req.query.period === "half" && market !== "goals";
+    const half = req.query.period === "half" && !!MK[market];
     const k = half ? 0.46 : 1;
     const name = String(req.query.name || "amigo").slice(0, 30);
     const limit = Date.now() + 36 * 3600e3;
-    const soccer = data.events.filter(e => e.s === "Fútbol" && new Date(e.ts).getTime() < limit);
-    if (!soccer.length) return res.json({ none: "No hay partidos de fútbol en las próximas 36 horas." });
-    const label = market === "goals" ? "goles" : MK[market].label;
+    const sport = market.startsWith("nba") ? "Baloncesto" : "Fútbol";
+    const soccer = data.events.filter(e => e.s === sport && new Date(e.ts).getTime() < limit);
+    if (!soccer.length) return res.json({ none: market.startsWith("nba") ? "No hay partidos de baloncesto en las próximas 36 horas." : "No hay partidos de fútbol en las próximas 36 horas." });
+    const LBL = { goals: "goles", winner: "ganador del partido", nba: "ganador del partido en la NBA", nbatotal: "total de puntos en la NBA", nbaspread: "hándicap en la NBA" };
+    const label = LBL[market] || MK[market].label;
     const head = `🤖 ${name}, me pediste una cuota baja con respaldo estadístico, específicamente en el mercado de ${label}. Después de analizar los encuentros de hoy, esta es mi mejor selección:`;
     let body;
-    if (market === "goals") {
+    if (!MK[market]) {
       let best = null;
       for (const e of soccer) for (const x of e.mk) {
-        if (x[4] !== "totals") continue;
-        if (!best || x[1] > best.p) best = { e, label: x[0].split(" · ")[0], book: x[0].split(" · ")[1], p: x[1], o: x[2] };
+        const want = market === "goals" || market === "nbatotal" ? "totals" : market === "nbaspread" ? "spreads" : "h2h";
+        if (x[4] !== want || x[0].startsWith("Empate")) continue;
+        const score = (market === "nbatotal" || market === "nbaspread") ? x[1] * x[2] : x[1];
+        if (!best || score > best.score) best = { e, label: x[0].split(" · ")[0], book: x[0].split(" · ")[1], p: x[1], o: x[2], score };
       }
-      if (!best) return res.json({ none: "No encontré cuotas de goles con suficientes casas." });
+      if (!best) return res.json({ none: "No encontré cuotas de ese mercado con suficientes casas." });
       const ev = best.p * best.o - 1;
       const xg = best.e.xg ? best.e.xg[0] + best.e.xg[1] : null;
-      body = `🏆 ${best.e.l}\n⚽ ${best.e.h} vs. ${best.e.a}\n🎯 ${best.label}.\n📊 Cuota: ${best.o.toFixed(2)} (${best.book})\n⏰ ${best.e.t}\n\n` + (xg ? `Mi proyección estadística es de ${xg.toFixed(1)} goles en el partido.\n` : "") + `Probabilidad estimada: ${(best.p * 100).toFixed(0)}%. ` + (ev > 0.03 ? `✅ Tiene valor (EV +${(ev * 100).toFixed(1)}%).` : `Sin valor claro a esa cuota (EV ${(ev * 100).toFixed(1)}%).`) + `\n\n⚠️ La cuota es la mejor entre varias casas. Verifica la de tu casa.`;
+      body = `🏆 ${best.e.l}\n${market.startsWith("nba") ? "🏀" : "⚽"} ${best.e.h} vs. ${best.e.a}\n🎯 ${best.label}.\n📊 Cuota: ${best.o.toFixed(2)} (${best.book})\n⏰ ${best.e.t}\n\n` + (market === "goals" && xg ? `Mi proyección estadística es de ${xg.toFixed(1)} goles en el partido.\n` : "") + `Probabilidad estimada: ${(best.p * 100).toFixed(0)}%. ` + (ev > 0.03 ? `✅ Tiene valor (EV +${(ev * 100).toFixed(1)}%).` : `Sin valor claro a esa cuota (EV ${(ev * 100).toFixed(1)}%).`) + `\n\n⚠️ La cuota es la mejor entre varias casas. Verifica la de tu casa.`;
     } else {
       const cfg = MK[market];
       const find = n => { for (const t of tables.values()) { const f = findTeam(t, n); if (f) return f; } return null; };

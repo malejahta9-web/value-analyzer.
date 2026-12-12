@@ -148,8 +148,8 @@ input,select{width:100%;padding:9px;border:1px solid var(--bd);border-radius:9px
 
 <section id="fouls" class="hide">
  <div class="c"><h2>🤖 Selección del día</h2>
-  <label>Mercado</label><select id="pm"><option value="fouls">Faltas</option><option value="cards">Tarjetas</option><option value="corners">Córneres</option><option value="goals">Goles (más/menos 2.5)</option></select>
-  <label style="margin-top:8px">Periodo (no aplica a goles)</label><select id="pp"><option value="full">Partido completo</option><option value="half">Primer tiempo</option></select>
+  <label>Mercado</label><select id="pm"><option value="fouls">Faltas</option><option value="cards">Tarjetas</option><option value="corners">Córneres</option><option value="goals">Goles (más/menos 2.5)</option><option value="winner">Ganador del partido (fútbol)</option><option value="nba">Baloncesto NBA (ganador)</option><option value="nbatotal">NBA: total de puntos</option><option value="nbaspread">NBA: hándicap</option></select>
+  <label style="margin-top:8px">Periodo (solo faltas, tarjetas y córneres)</label><select id="pp"><option value="full">Partido completo</option><option value="half">Primer tiempo</option></select>
   <button class="b" onclick="foulsPick()">Pedir selección</button>
   <div id="pickbox"></div>
  </div>
